@@ -191,6 +191,9 @@ object ExtensionHub {
         try { f.get() } catch (e: java.util.concurrent.ExecutionException) { throw (e.cause ?: e) }
     }
 
+    /** Còn trang game nào đang chạy để nhận lệnh không (gọi trên luồng chính). */
+    fun hasContentPage(): Boolean = endpoints.any { it.kind == Kind.CONTENT }
+
     // ------------------------------------------------------------------ storage
 
     private fun handleSet(data: String, proxy: JavaScriptReplyProxy) {

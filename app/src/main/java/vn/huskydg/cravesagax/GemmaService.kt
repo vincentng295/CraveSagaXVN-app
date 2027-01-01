@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -215,7 +216,7 @@ object GemmaJob {
                 processed += chunk.size
                 state = "running"
                 statusText = progressText()
-                Notifier.updateJob(ctx, statusText, processed, total)
+                if (!cancelled) Notifier.updateJob(ctx, statusText, processed, total)
                 pushStatus(updates)
 
                 contents.put(turn("model", raw)) // giữ ngữ cảnh cho lượt kế tiếp
@@ -240,6 +241,8 @@ object GemmaJob {
             running = false
             conn = null
             ctx.stopService(Intent(ctx, GemmaService::class.java))
+            // Nếu service không lên được foreground thì thông báo không tự mất theo service.
+            NotificationManagerCompat.from(ctx).cancel(Notifier.ID_JOB)
         }
     }
 

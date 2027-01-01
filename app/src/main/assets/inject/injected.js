@@ -255,6 +255,12 @@ const GEMINI_SYSTEM_INSTRUCTION = "Bạn là AI chuyên chỉnh sửa bản dị
  * postMessage, giống cơ chế GAME_ENGINE_UPDATE / GAME_DICT_UPDATE đã có sẵn.
  */
 let __gemmaReqCounter = 0;
+// Hàm hủy của các request Gemma đang chờ (dùng cho nút "Buộc dừng").
+const gemmaPendingAborts = new Set();
+const GEMMA_ABORTED = 'GEMMA_ABORTED';
+function isGemmaAborted(err) {
+    return !!err && err.message === GEMMA_ABORTED;
+}
 // contents: mảng conversation turns dạng [{role:'user'|'model', parts:[{text}]}]
 // giống format "contents" của Gemini API — gửi NGUYÊN cả lịch sử hội thoại mỗi lần
 // (API không lưu state), để model thấy được các lượt dịch trước đó và giữ nhất
@@ -263,8 +269,17 @@ function requestGemmaBatchFromContentScript(contents, onRetry) {
     return new Promise((resolve, reject) => {
         const requestId = 'gemma_' + Date.now() + '_' + (++__gemmaReqCounter);
 
+        const abort = () => {
+            clearTimeout(timeoutId);
+            offHandler();
+            gemmaPendingAborts.delete(abort);
+            reject(new Error(GEMMA_ABORTED));
+        };
+        gemmaPendingAborts.add(abort);
+
         const timeoutId = setTimeout(() => {
             offHandler();
+            gemmaPendingAborts.delete(abort);
             reject(new Error('Timeout chờ phản hồi từ content script (10 phút)'));
         }, 600000);
 
@@ -284,6 +299,7 @@ function requestGemmaBatchFromContentScript(contents, onRetry) {
             if (!event.data.type || event.data.type !== 'GEMMA_BATCH_RESULT') return;
             clearTimeout(timeoutId);
             offHandler();
+            gemmaPendingAborts.delete(abort);
             if (event.data.error) {
                 reject(new Error(event.data.error));
             } else {
@@ -469,11 +485,12 @@ async function gemmaQueuePump() {
             // Job mới tạo còn đang chờ chụp bản Google (tối đa 2 phút), job khôi phục thì đã sẵn sàng.
             let guard = 0;
             while (!job.ready && guard++ < 24) await gemmaQueueSleep(5000);
+            if (gemmaQueue.jobs[0] !== job) continue; // đã bị buộc dừng trong lúc chờ
             job.ready = true;
 
             // Tạm dừng nếu đang dịch Gemma ở tiền cảnh / thiếu key / không dùng Gemma.
             let paused = false;
-            while (gemmaToastActiveCount > 0 || !geminiApiKey || translateEngine !== 'gemma') {
+            while (gemmaQueue.jobs[0] === job && (gemmaToastActiveCount > 0 || !geminiApiKey || translateEngine !== 'gemma')) {
                 if (!paused) {
                     paused = true;
                     notifyQueue(gemmaToastActiveCount > 0
@@ -482,6 +499,7 @@ async function gemmaQueuePump() {
                 }
                 await gemmaQueueSleep(5000);
             }
+            if (gemmaQueue.jobs[0] !== job) continue;
 
             // Câu nào đã có trong từ điển do người dùng sửa tay thì không cần dịch lại.
             const todo = job.items.filter((it) => {
@@ -522,6 +540,7 @@ async function gemmaQueuePump() {
                     showGemmaDoneToast(`Gemma đã dịch lại ${entries.length} câu ở nền${job.fileName ? ` (${job.fileName})` : ''}. Vào lại đoạn truyện để thấy bản dịch mới.`);
                 }
             } catch (err) {
+                if (isGemmaAborted(err)) continue;
                 gemmaQueue.failStreak++;
                 const nextS = gemmaQueueDelayS();
                 console_error('[Gemma queue] Lỗi, sẽ thử lại:', err);
@@ -1467,11 +1486,24 @@ onExtensionMessage((event) => {
     // Dịch 1 lô câu thoại bằng Gemma, KHÔNG BAO GIỜ fallback về Google Dịch. Khi lỗi, hiện
     // NGAY thông báo hệ thống kèm 2 nút: "Dịch lại" (thử 1 lần) và "Dịch đến khi thành công"
     // (tự thử lại sau 10s, 20s, 30s... tối đa 1p30s, lặp mãi tới khi xong; có nút "Dừng tự thử").
-    let gemmaActionResolver = null;
+    // Nhiều file truyện có thể cùng chờ một lúc -> giữ tất cả, không ghi đè nhau.
+    const gemmaActionResolvers = new Set();
     onExtensionMessage((event) => {
         if (!event.data || event.data.type !== 'GEMMA_USER_ACTION') return;
-        if (gemmaActionResolver) gemmaActionResolver(event.data.action);
+        const action = event.data.action;
+        if (action === 'force_stop') forceStopGemma();
+        Array.from(gemmaActionResolvers).forEach((resolve) => resolve(action));
     });
+
+    function forceStopGemma() {
+        gemmaQueue.jobs.length = 0;
+        gemmaQueue.failStreak = 0;
+        gemmaQueuePersist();
+        Array.from(gemmaPendingAborts).forEach((abort) => abort());
+        notifyApp('clear');
+        notifyApp('retry_clear');
+        notifyApp('queue_clear');
+    }
 
     // Chờ người dùng bấm nút trên thông báo (hoặc hết [timeoutMs] -> 'timeout'; null = chờ mãi).
     function waitGemmaAction(timeoutMs) {
@@ -1479,10 +1511,10 @@ onExtensionMessage((event) => {
             let timer = null;
             const done = (a) => {
                 if (timer) clearTimeout(timer);
-                gemmaActionResolver = null;
+                gemmaActionResolvers.delete(done);
                 resolve(a);
             };
-            gemmaActionResolver = done;
+            gemmaActionResolvers.add(done);
             if (timeoutMs != null) timer = setTimeout(() => done('timeout'), timeoutMs);
         });
     }
@@ -1500,19 +1532,23 @@ onExtensionMessage((event) => {
                 return new Map(Object.entries(map));
             } catch (err) {
                 hideGemmaToast();
+                if (isGemmaAborted(err)) throw err;
                 const reason = extractApiErrorMessage(err && err.message);
                 if (auto) {
                     const waitS = GEMMA_QUEUE_DELAYS_S[Math.min(failStreak, GEMMA_QUEUE_DELAYS_S.length - 1)];
                     failStreak++;
                     notifyApp('retry_auto', `Gemma lỗi: ${reason}. Tự thử lại sau ${formatWaitVi(waitS)} (lần ${failStreak + 1})...`);
                     const a = await waitGemmaAction(waitS * 1000);
+                    if (a === 'force_stop') throw new Error(GEMMA_ABORTED);
                     if (a === 'stop') auto = false; // rơi xuống hỏi lại bên dưới
                     else continue;                  // 'timeout' hoặc 'retry' (dịch lại ngay)
                 }
                 if (!auto) {
                     notifyApp('retry_prompt', `Gemma lỗi: ${reason}\nChọn "Dịch lại" hoặc "Dịch đến khi thành công".`);
                     const a = await waitGemmaAction(null);
+                    if (a === 'force_stop') throw new Error(GEMMA_ABORTED);
                     if (a === 'auto') { auto = true; failStreak = 0; }
+                    else notifyApp('retry_clear'); // đang thử lại, không để thông báo lỗi cũ treo
                     // 'retry' -> lặp lại vòng while, gọi Gemma lần nữa
                 }
             }
@@ -1798,7 +1834,8 @@ onExtensionMessage((event) => {
                 })
                 .catch((err) => {
                     console_error("Lỗi dịch, dùng bản gốc:", err);
-                    showGemmaErrorToast(`Lỗi dịch, dùng bản gốc: ${extractApiErrorMessage(err && err.message)}`);
+                    // Người dùng tự bấm "Buộc dừng" thì không báo lỗi nữa.
+                    if (!isGemmaAborted(err)) showGemmaErrorToast(`Lỗi dịch, dùng bản gốc: ${extractApiErrorMessage(err && err.message)}`);
                     st.translatedText = rawText;
                 })
                 .finally(() => {

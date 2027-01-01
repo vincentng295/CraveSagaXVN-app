@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
  *  - "clear"   : gỡ thông báo "đang dịch"
  *  - "retry_prompt" / "retry_auto" / "retry_clear": lỗi Gemma ở game, có nút Dịch lại / Dịch đến khi thành công
  *  - "queue"   : hàng đợi dịch nền Gemma (đang chờ thử lại / đang dịch lại), "queue_clear" để gỡ
+ * Các thông báo cố định của trang game đều có nút "Buộc dừng" (xem [GemmaActionReceiver]).
  * Chưa được cấp quyền thông báo (Android 13+) thì tạm dùng Toast để không mất tin.
  */
 object Notifier {
@@ -112,6 +113,20 @@ object Notifier {
     private fun retryAction(ctx: Context, action: String, req: Int): PendingIntent {
         val i = Intent(ctx, GemmaActionReceiver::class.java).putExtra(GemmaActionReceiver.EXTRA_ACTION, action)
         return PendingIntent.getBroadcast(ctx, req, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
+    private fun NotificationCompat.Builder.addForceStop(ctx: Context) = addAction(
+        android.R.drawable.ic_delete, "Buộc dừng", retryAction(ctx, GemmaActionReceiver.ACTION_FORCE_STOP, 14)
+    )
+
+    /** Gỡ mọi thông báo do trang game điều khiển (trang bị đóng thì không còn ai gỡ chúng). */
+    fun clearPageNotifications(ctx: Context) {
+        main.post {
+            val nm = NotificationManagerCompat.from(ctx)
+            nm.cancel(ID_PROGRESS)
+            nm.cancel(ID_RETRY)
+            nm.cancel(ID_QUEUE)
+        }
     }
 
     private fun openOptionsIntent(ctx: Context): PendingIntent {
@@ -203,6 +218,7 @@ object Notifier {
                         .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                         .setContentIntent(openGameIntent(ctx))
                         .setTimeoutAfter(10 * 60 * 1000L) // phòng khi trang bị đóng mà chưa kịp "clear"
+                        .addForceStop(ctx)
                         .build()
                     try { nm.notify(ID_PROGRESS, n) } catch (_: SecurityException) {}
                 }
@@ -218,6 +234,7 @@ object Notifier {
                         .setContentIntent(openGameIntent(ctx))
                         .addAction(android.R.drawable.ic_popup_sync, "Dịch lại", retryAction(ctx, "retry", 11))
                         .addAction(android.R.drawable.ic_menu_rotate, "Dịch đến khi thành công", retryAction(ctx, "auto", 12))
+                        .addForceStop(ctx)
                         .build()
                     try { nm.notify(ID_RETRY, n) } catch (_: SecurityException) {}
                 }
@@ -235,6 +252,7 @@ object Notifier {
                         .setContentIntent(openGameIntent(ctx))
                         .addAction(android.R.drawable.ic_popup_sync, "Dịch lại ngay", retryAction(ctx, "retry", 11))
                         .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dừng tự thử", retryAction(ctx, "stop", 13))
+                        .addForceStop(ctx)
                         .build()
                     try { nm.notify(ID_RETRY, n) } catch (_: SecurityException) {}
                 }
@@ -251,6 +269,7 @@ object Notifier {
                         .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                         .setContentIntent(openGameIntent(ctx))
                         .setTimeoutAfter(5 * 60 * 1000L) // mỗi lần cập nhật được đặt lại; tối đa chờ 1p30s giữa 2 lần
+                        .addForceStop(ctx)
                         .build()
                     try { nm.notify(ID_QUEUE, n) } catch (_: SecurityException) {}
                 }

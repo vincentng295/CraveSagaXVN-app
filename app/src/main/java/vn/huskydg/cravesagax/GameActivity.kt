@@ -54,6 +54,7 @@ class GameActivity : AppCompatActivity() {
         }
         ExtensionHub.init(applicationContext)
         Notifier.requestPermissionIfNeeded(this)
+        Notifier.clearPageNotifications(applicationContext) // thông báo còn sót từ lần app bị tắt ngang
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -221,6 +222,7 @@ class GameActivity : AppCompatActivity() {
             (panelView.parent as? ViewGroup)?.removeView(panelView)
             gameView.destroy()
             panelView.destroy()
+            Notifier.clearPageNotifications(applicationContext)
         }
         super.onDestroy()
     }
