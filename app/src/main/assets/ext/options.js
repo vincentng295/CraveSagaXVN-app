@@ -415,7 +415,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // request quá lớn, đồng thời model vẫn giữ ngữ cảnh xuyên suốt nhờ thấy lại các
     // cặp user/model của những lô trước. Gemma hỗ trợ tới ~256k token nên hầu như
     // không có nguy cơ vượt giới hạn context dù nối nhiều lượt.
-    const GEMMA_DIALOG_CHUNK_SIZE = 150;
+    const GEMMA_DIALOG_CHUNK_SIZE = 50;
 
     function buildDialogChunks(items, size) {
         const chunks = [];
@@ -602,17 +602,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
             contents.push({ role: 'user', parts: [{ text: userText }] });
 
-            let rawText;
-            try {
-                rawText = await sendGemmaTurn(contents, apiKey, onRetryNotice);
-            } catch (err) {
-                err.processedCount = processedCount;
-                err.partialMap = map;
-                throw err;
+            // Lô đầu lỗi thì ném ra ngoài; từ lô thứ 2 thì thử lại đến khi được.
+            let rawText, responseItems;
+            while (true) {
+                try {
+                    rawText = await sendGemmaTurn(contents, apiKey, onRetryNotice);
+                    responseItems = parseGemmaRawText(rawText);
+                    break;
+                } catch (err) {
+                    if (i === 0) {
+                        err.processedCount = processedCount;
+                        err.partialMap = map;
+                        throw err;
+                    }
+                    const waitMs = err.retryDelayMs || GEMMA_DEFAULT_RETRY_DELAY_MS;
+                    gemmaRetranslateStatus.innerText = `Lỗi ở lô ${i + 1}/${chunks.length}, thử lại sau ${Math.ceil(waitMs / 1000)}s...`;
+                    await new Promise((r) => setTimeout(r, waitMs));
+                }
             }
 
             const chunkMap = {};
-            const responseItems = parseGemmaRawText(rawText);
             responseItems.forEach((item) => {
                 if (item && typeof item.original === 'string' && typeof item.translated === 'string') {
                     map[item.original] = item.translated;

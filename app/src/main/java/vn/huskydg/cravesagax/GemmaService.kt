@@ -70,7 +70,7 @@ class GemmaService : Service() {
 object GemmaJob {
     private const val TAG = "GemmaJob"
     private const val DEFAULT_MODEL = "gemma-4-31b-it"
-    private const val CHUNK_SIZE = 150
+    private const val CHUNK_SIZE = 50
     private const val MAX_RETRIES = 3
     private const val DEFAULT_RETRY_DELAY_MS = 30_000L
     private const val NETWORK_RETRY_DELAY_MS = 5_000L
@@ -202,8 +202,27 @@ object GemmaJob {
                 }
                 contents.put(turn("user", userText))
 
-                val raw = sendTurn(contents, apiKey, model)
-                val map = parseResponse(raw)
+                // Lô đầu lỗi thì báo lỗi luôn; từ lô thứ 2 thì thử lại đến khi được (giữ nguyên phần đã dịch).
+                var raw: String
+                var map: Map<String, String>
+                while (true) {
+                    try {
+                        raw = sendTurn(contents, apiKey, model)
+                        map = parseResponse(raw)
+                        break
+                    } catch (e: CancelledException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (cancelled) throw CancelledException()
+                        if (i == 0) throw e
+                        val delay = when (e) {
+                            is HttpError -> parseRetryDelayMs(e.body) ?: DEFAULT_RETRY_DELAY_MS
+                            is IOException -> NETWORK_RETRY_DELAY_MS
+                            else -> DEFAULT_RETRY_DELAY_MS
+                        }
+                        waitBeforeRetry("Lỗi ở lô ${i + 1}/${chunks.size}: ${shortError(e)}\nThử lại sau ${delay / 1000}s...", delay)
+                    }
+                }
 
                 val updates = LinkedHashMap<String, String>()
                 for (item in chunk) {

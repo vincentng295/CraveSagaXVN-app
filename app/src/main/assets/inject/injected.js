@@ -325,7 +325,31 @@ function requestGemmaBatchFromContentScript(contents, onRetry) {
 // timeout của 1 request quá lớn, đồng thời model vẫn giữ được ngữ cảnh xuyên suốt
 // nhờ thấy lại các cặp user/model của những lô trước. Gemma hỗ trợ tới ~256k
 // token nên hầu như không có nguy cơ vượt giới hạn context dù nối nhiều lượt.
-const GEMMA_DIALOG_CHUNK_SIZE = 150;
+const GEMMA_DIALOG_CHUNK_SIZE = 50;
+
+// Số giây chờ trước khi gửi lại 1 lô: theo "retryDelay" của API (+1s), không có thì mặc định.
+function gemmaRetryWaitMs(err) {
+    const msg = String((err && err.message) || err);
+    const m = msg.match(/"retryDelay"\s*:\s*"([\d.]+)s"/);
+    if (m) return Math.ceil(parseFloat(m[1]) * 1000) + 1000;
+    return /failed to fetch|network/i.test(msg) ? 5000 : 30000;
+}
+
+// Chờ, nhưng nút "Buộc dừng" cắt ngang được.
+function gemmaAbortableSleep(ms) {
+    return new Promise((resolve, reject) => {
+        const abort = () => {
+            clearTimeout(timer);
+            gemmaPendingAborts.delete(abort);
+            reject(new Error(GEMMA_ABORTED));
+        };
+        const timer = setTimeout(() => {
+            gemmaPendingAborts.delete(abort);
+            resolve();
+        }, ms);
+        gemmaPendingAborts.add(abort);
+    });
+}
 
 function buildDialogChunks(items, size) {
     const chunks = [];
@@ -374,8 +398,22 @@ async function callGemmaBatch(uniqueItems, opts) {
 
             contents.push({ role: 'user', parts: [{ text: userText }] });
 
-            const rawText = await requestGemmaBatchFromContentScript(contents, opts && opts.onRetry);
-            const items = parseGemmaRawText(rawText);
+            // Lô đầu lỗi thì ném ra ngoài; từ lô thứ 2 thì thử lại đến khi được (giữ nguyên phần đã dịch).
+            let rawText, items;
+            while (true) {
+                try {
+                    rawText = await requestGemmaBatchFromContentScript(contents, opts && opts.onRetry);
+                    items = parseGemmaRawText(rawText);
+                    break;
+                } catch (err) {
+                    if (i === 0 || isGemmaAborted(err)) throw err;
+                    const waitMs = gemmaRetryWaitMs(err);
+                    const text = `Lỗi ở lô ${i + 1}/${chunks.length}: ${extractApiErrorMessage(err.message)}. Thử lại sau ${Math.ceil(waitMs / 1000)}s...`;
+                    if (opts && opts.onRetry) opts.onRetry(text);
+                    else updateGemmaToast(text);
+                    await gemmaAbortableSleep(waitMs);
+                }
+            }
 
             items.forEach((item) => {
                 if (item && typeof item.original === 'string' && typeof item.translated === 'string') {
