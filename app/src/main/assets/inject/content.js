@@ -552,7 +552,129 @@ injectedPort.addEventListener('message', (event) => {
     const d = event.data;
     if (!d || d.type !== 'APP_NOTIFY') return;
     if (typeof chrome.__notify === 'function') chrome.__notify(d.kind, d.text);
+    else showPageNotice(d.kind, d.text || ''); // extension Chrome PC: không có thông báo của app
 });
+
+// ==== Overlay thông báo ở đầu trang (extension Chrome PC) ====
+// Cùng các loại thông báo và nút bấm như Notifier.kt bên Android.
+const NOTICE_CSS = `
+.box { display: flex; flex-direction: column; align-items: center; gap: 8px; font: 13px/1.4 system-ui, sans-serif; }
+.card { pointer-events: auto; box-sizing: border-box; width: min(520px, calc(100vw - 16px)); padding: 10px 12px;
+    background: #0f1220f2; color: #fff; border: 1px solid #ffffff2e; border-left: 4px solid #5b9dff;
+    border-radius: 8px; box-shadow: 0 4px 16px #0008; }
+.card.error { border-left-color: #ff5d5d; }
+.card.done { border-left-color: #4cd47a; }
+.title { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.spin { width: 10px; height: 10px; border: 2px solid #ffffff40; border-top-color: #fff; border-radius: 50%;
+    animation: spin 1s linear infinite; }
+.text { margin-top: 2px; white-space: pre-line; overflow-wrap: anywhere; max-height: 30vh; overflow: auto; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+button { font: inherit; color: #fff; background: #ffffff1f; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+button:hover { background: #ffffff38; }
+button.stop { background: #b3261e; margin-left: auto; }
+@keyframes spin { to { transform: rotate(360deg); } }
+`;
+
+const NOTICE_FORCE_STOP = ['force_stop', 'Buộc dừng'];
+// slot: thông báo cùng slot thay thế nhau; timeout (ms): tự ẩn.
+const NOTICE_KINDS = {
+    progress: { slot: 'progress', title: 'Đang dịch', spin: true, actions: [NOTICE_FORCE_STOP], timeout: 10 * 60 * 1000 },
+    retry_prompt: {
+        slot: 'retry', title: 'Gemma lỗi — game đang chờ', tone: 'error',
+        actions: [['retry', 'Dịch lại'], ['auto', 'Dịch đến khi thành công'], NOTICE_FORCE_STOP]
+    },
+    retry_auto: {
+        slot: 'retry', title: 'Gemma đang tự thử lại', spin: true,
+        actions: [['retry', 'Dịch lại ngay'], ['stop', 'Dừng tự thử'], NOTICE_FORCE_STOP]
+    },
+    queue: { slot: 'queue', title: 'Dịch nền Gemma', spin: true, actions: [NOTICE_FORCE_STOP], timeout: 5 * 60 * 1000 },
+    done: { slot: 'result', title: 'Dịch hoàn tất', tone: 'done', timeout: 10000 },
+    error: { slot: 'result', title: 'Lỗi dịch', tone: 'error', timeout: 10000 }
+};
+const NOTICE_CLEARS = { clear: 'progress', retry_clear: 'retry', queue_clear: 'queue' };
+
+const noticeCards = new Map(); // slot -> { card, timer }
+let noticeHost = null;
+let noticeBox = null;
+
+function removeNotice(slot) {
+    const n = noticeCards.get(slot);
+    if (!n) return;
+    clearTimeout(n.timer);
+    n.card.remove();
+    noticeCards.delete(slot);
+    if (!noticeCards.size) noticeHost.remove();
+}
+
+function mountNoticeHost() {
+    if (!noticeHost) {
+        noticeHost = document.createElement('div');
+        // popover -> nằm trên top layer, vẫn thấy được khi game ở chế độ toàn màn hình.
+        noticeHost.setAttribute('popover', 'manual');
+        noticeHost.style.cssText = 'position:fixed;inset:8px 0 auto 0;z-index:2147483647;margin:0;padding:0;border:0;' +
+            'width:100%;background:transparent;overflow:visible;pointer-events:none';
+        const root = noticeHost.attachShadow({ mode: 'closed' });
+        const style = document.createElement('style');
+        style.textContent = NOTICE_CSS;
+        noticeBox = document.createElement('div');
+        noticeBox.className = 'box';
+        root.append(style, noticeBox);
+        // Không để cú bấm trên overlay lọt xuống game.
+        ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'touchstart', 'touchend'].forEach((type) => {
+            noticeHost.addEventListener(type, (e) => e.stopPropagation());
+        });
+    }
+    if (!noticeHost.isConnected) {
+        document.documentElement.appendChild(noticeHost);
+        try { noticeHost.showPopover(); } catch (e) { /* Chrome cũ: dùng z-index */ }
+    }
+}
+
+function noticeElement(tag, className, text) {
+    const el = document.createElement(tag);
+    el.className = className;
+    if (text) el.textContent = text;
+    return el;
+}
+
+function showPageNotice(kind, text) {
+    if (NOTICE_CLEARS[kind]) { removeNotice(NOTICE_CLEARS[kind]); return; }
+    const spec = NOTICE_KINDS[kind];
+    if (!spec || !text) return;
+    if (spec.slot === 'result') removeNotice('progress');
+    mountNoticeHost();
+
+    let n = noticeCards.get(spec.slot);
+    if (!n) {
+        n = { card: noticeElement('div', 'card'), timer: null, kind: null };
+        noticeCards.set(spec.slot, n);
+        noticeBox.appendChild(n.card);
+    }
+    // Chỉ dựng lại khi đổi loại, để nút không bị thay ngay lúc người dùng đang bấm.
+    if (n.kind !== kind) {
+        n.kind = kind;
+        n.card.className = 'card ' + (spec.tone || '');
+        const title = noticeElement('div', 'title');
+        if (spec.spin) title.appendChild(noticeElement('span', 'spin'));
+        title.appendChild(noticeElement('span', '', spec.title));
+        const actions = noticeElement('div', 'actions');
+        const buttons = spec.actions || [[null, 'Đóng']];
+        buttons.forEach(([action, label]) => {
+            const b = noticeElement('button', action === 'force_stop' ? 'stop' : '', label);
+            b.type = 'button';
+            b.addEventListener('click', () => {
+                if (action) sendToInjected({ type: 'GEMMA_USER_ACTION', action });
+                if (!action || action === 'force_stop') removeNotice(spec.slot);
+            });
+            actions.appendChild(b);
+        });
+        n.card.replaceChildren(title, noticeElement('div', 'text'), actions);
+    }
+    n.card.querySelector('.text').textContent = text;
+
+    clearTimeout(n.timer);
+    if (spec.timeout) n.timer = setTimeout(() => removeNotice(spec.slot), spec.timeout);
+}
 
 injectedPort.addEventListener('message', async (event) => {
     if (!event.data || event.data.type !== 'GEMMA_BATCH_REQUEST') return;
